@@ -69,8 +69,6 @@ function runBridge(input: {
   readonly state?: ChannelBridge.BridgeState;
   /** The images the channel serves, by source; any other fails to fetch. */
   readonly images?: Record<string, Uint8Array>;
-  /** Runs whose task posts with channel_say in a conversation, as their first item arrives. */
-  readonly onSay?: Record<string, string>;
 }) {
   const posts: Array<{ ref: string; text: string }> = [];
   const sent: Array<{ threadId: string; text: string; attachments: ReadonlyArray<unknown> }> = [];
@@ -122,16 +120,7 @@ function runBridge(input: {
   } as never;
   const state = input.state ?? ChannelBridge.makeState();
   const engine = {
-    streamDomainEvents: Stream.fromIterable(input.events ?? []).pipe(
-      Stream.tap((event) =>
-        Effect.sync(() => {
-          const said = event.runId === undefined ? undefined : input.onSay?.[event.runId];
-          if (event.type === "turn-item.updated" && said !== undefined) {
-            ChannelBridge.noteSaid(state, event.threadId, said);
-          }
-        }),
-      ),
-    ),
+    streamDomainEvents: Stream.fromIterable(input.events ?? []),
   } as never;
   const saveImages = (
     threadId: string,
@@ -154,96 +143,66 @@ function runBridge(input: {
 
 const task = thread("task", { tags: [ORIGIN] });
 
-/** The note that wakes a task when one of its delegate_task children finishes. */
-const childResult = {
-  type: "notification",
-  source: { kind: "delegated_task", taskIds: [] },
-  outcome: "completed",
-  summary: "Delegated task completed",
-};
-
 describe("ChannelBridge", () => {
-  it.effect(
-    "posts each answer where the task came from, but only a merge's pull request wake",
-    () =>
-      Effect.gen(function* () {
-        const { posts, statuses } = yield* runBridge({
-          events: [
-            // An accepted proposal's worker starts before it is tagged with where it came from.
-            threadEvent({ tags: [] }),
-            runEvent("run.created", "running"),
-            threadEvent({ tags: [ORIGIN], title: "Add CSV export" }),
-            itemEvent({ type: "assistant_message", text: "Working on it", streaming: true }),
-            itemEvent({
-              type: "assistant_message",
-              text: "Done: **CSV** works.",
-              streaming: false,
-            }),
-            runEvent("run.updated", "completed"),
-            runEvent("run.created", "running", "run:2"),
-            runEvent("run.updated", "interrupted", "run:2"),
-            // T3 woke the task about its pull request: what it concludes is for itself.
-            runEvent("run.created", "running", "run:3", "task", "message:pr-watch:abc"),
-            itemEvent({ type: "assistant_message", text: "CI passed.", streaming: false }, "run:3"),
-            runEvent("run.updated", "completed", "run:3", "task", "message:pr-watch:abc"),
-            // A merge ends the work, so its answer is the close.
-            runEvent("run.created", "running", "run:4", "task", "message:pr-watch:merged:def"),
-            itemEvent({ type: "assistant_message", text: "Merged.", streaming: false }, "run:4"),
-            runEvent("run.updated", "completed", "run:4", "task", "message:pr-watch:merged:def"),
-          ],
-        });
-        assert.deepStrictEqual(
-          posts.map((post) => post.text),
-          ["Done: **CSV** works.", "Stopped.", "Merged."],
-        );
-        assert.deepStrictEqual(statuses, [
-          [ORIGIN, "working"],
-          [ORIGIN, "idle"],
-          [ORIGIN, "working"],
-          [ORIGIN, "idle"],
-          [ORIGIN, "working"],
-          [ORIGIN, "idle"],
-          [ORIGIN, "working"],
-          [ORIGIN, "idle"],
-        ]);
-      }),
-  );
-
-  it.effect("answers a message asked from another conversation there, once", () =>
+  it.effect("posts nothing when a run ends, however it ended, and shows the task working", () =>
     Effect.gen(function* () {
-      const elsewhere = "slack:C2:1700000000.000200";
-      const state = ChannelBridge.makeState();
-      state.answerIn.set("route:task:2", elsewhere);
-      state.answerIn.set("route:task:3", elsewhere);
-      const { posts } = yield* runBridge({
-        state,
-        existing: [task],
+      const { posts, statuses } = yield* runBridge({
         events: [
-          runEvent("run.created", "running", "run:2", "task", "route:task:2"),
-          itemEvent(
-            { type: "assistant_message", text: "Isolation is done.", streaming: false },
-            "run:2",
-          ),
-          runEvent("run.updated", "completed", "run:2", "task", "route:task:2"),
-          // The task already answered there with channel_say, so its final message is not repeated.
-          runEvent("run.created", "running", "run:3", "task", "route:task:3"),
-          itemEvent({ type: "assistant_message", text: "Said it.", streaming: false }, "run:3"),
-          runEvent("run.updated", "completed", "run:3", "task", "route:task:3"),
-          // Its own conversation still gets everything else.
-          runEvent("run.created", "running", "run:4"),
+          // An accepted proposal's worker starts before it is tagged with where it came from.
+          threadEvent({ tags: [] }),
+          runEvent("run.created", "running"),
+          threadEvent({ tags: [ORIGIN], title: "Add CSV export" }),
+          itemEvent({ type: "assistant_message", text: "Done: **CSV** works.", streaming: false }),
+          runEvent("run.updated", "completed"),
+          runEvent("run.created", "running", "run:2"),
+          runEvent("run.updated", "interrupted", "run:2"),
+          runEvent("run.created", "running", "run:3"),
+          runEvent("run.updated", "failed", "run:3"),
+          runEvent("run.created", "running", "run:4", "task", "message:pr-watch:merged:def"),
           itemEvent({ type: "assistant_message", text: "Merged.", streaming: false }, "run:4"),
-          runEvent("run.updated", "completed", "run:4"),
+          runEvent("run.updated", "completed", "run:4", "task", "message:pr-watch:merged:def"),
         ],
-        onSay: { "run:3": elsewhere },
       });
-      assert.deepStrictEqual(posts, [
-        { ref: elsewhere, text: "Isolation is done." },
-        { ref: ORIGIN, text: "Merged." },
+      assert.deepStrictEqual(posts, []);
+      assert.deepStrictEqual(statuses, [
+        [ORIGIN, "working"],
+        [ORIGIN, "idle"],
+        [ORIGIN, "working"],
+        [ORIGIN, "idle"],
+        [ORIGIN, "working"],
+        [ORIGIN, "idle"],
+        [ORIGIN, "working"],
+        [ORIGIN, "idle"],
       ]);
     }),
   );
 
-  it.effect("leaves a task's delegate_task children to it, and posts once they finish", () =>
+  it.effect("shows a run asked from another conversation working there", () =>
+    Effect.gen(function* () {
+      const elsewhere = "slack:C2:1700000000.000200";
+      const state = ChannelBridge.makeState();
+      state.answerIn.set("route:task:2", elsewhere);
+      const { posts, statuses } = yield* runBridge({
+        state,
+        existing: [task],
+        events: [
+          runEvent("run.created", "running", "run:2", "task", "route:task:2"),
+          runEvent("run.updated", "completed", "run:2", "task", "route:task:2"),
+          runEvent("run.created", "running", "run:3"),
+          runEvent("run.updated", "completed", "run:3"),
+        ],
+      });
+      assert.deepStrictEqual(posts, []);
+      assert.deepStrictEqual(statuses, [
+        [elsewhere, "working"],
+        [elsewhere, "idle"],
+        [ORIGIN, "working"],
+        [ORIGIN, "idle"],
+      ]);
+    }),
+  );
+
+  it.effect("leaves a task's delegate_task children to it, working until they finish", () =>
     Effect.gen(function* () {
       const child = thread("child", {
         tags: [ORIGIN],
@@ -255,12 +214,9 @@ describe("ChannelBridge", () => {
         events: [
           runEvent("run.created", "running"),
           runEvent("run.created", "running", "run:c", "child"),
-          itemEvent({ type: "assistant_message", text: "Started a child.", streaming: false }),
           runEvent("run.updated", "completed"),
-          itemEvent({ type: "assistant_message", text: "Child result", streaming: false }, "run:c"),
           runEvent("run.updated", "completed", "run:c", "child"),
           runEvent("run.created", "running", "run:2"),
-          itemEvent({ type: "assistant_message", text: "All done.", streaming: false }, "run:2"),
           runEvent("run.updated", "completed", "run:2"),
         ],
       });
@@ -269,11 +225,8 @@ describe("ChannelBridge", () => {
         sent.map((call) => call.threadId),
         ["task"],
       );
-      assert.deepStrictEqual(
-        posts.map((post) => post.text),
-        ["All done."],
-      );
-      // Still working while the child runs; idle only after the task's own answer.
+      assert.deepStrictEqual(posts, []);
+      // Still working while the child runs; idle only after the task's own last run.
       assert.deepStrictEqual(statuses, [
         [ORIGIN, "working"],
         [ORIGIN, "working"],
@@ -282,73 +235,17 @@ describe("ChannelBridge", () => {
     }),
   );
 
-  it.effect("answers a question asked in Slack while the task's children still run", () =>
-    Effect.gen(function* () {
-      const child = thread("child", {
-        tags: [ORIGIN],
-        lineage: { parentThreadId: "task", relationshipToParent: "subagent", rootThreadId: "task" },
-      });
-      const { posts } = yield* runBridge({
-        existing: [thread("router", { tags: ["router"] }), task, child],
-        events: [
-          runEvent("run.created", "running", "run:c", "child"),
-          runEvent("run.created", "running", "run:1", "task", `${ORIGIN}:q1`),
-          itemEvent({ type: "assistant_message", text: "16 CPUs, 64 GB.", streaming: false }),
-          runEvent("run.updated", "completed", "run:1", "task", `${ORIGIN}:q1`),
-          runEvent("run.created", "running", "run:2", "task", "route:task:1"),
-          itemEvent(
-            { type: "assistant_message", text: "Started another child.", streaming: false },
-            "run:2",
-          ),
-          runEvent("run.updated", "completed", "run:2", "task", "route:task:1"),
-          // Another child's result wakes the task: that report is posted.
-          runEvent("run.created", "running", "run:3"),
-          itemEvent(childResult, "run:3"),
-          itemEvent(
-            { type: "assistant_message", text: "Images ready.", streaming: false },
-            "run:3",
-          ),
-          runEvent("run.updated", "completed", "run:3"),
-          // A report it already posted with channel_say is not repeated.
-          runEvent("run.created", "running", "run:4"),
-          itemEvent(childResult, "run:4"),
-          itemEvent({ type: "assistant_message", text: "Said it.", streaming: false }, "run:4"),
-          runEvent("run.updated", "completed", "run:4"),
-          // A tag that reaches the task mid-run makes that run's answer the user's.
-          runEvent("run.created", "running", "run:5"),
-          itemEvent(childResult, "run:5"),
-          itemEvent({ type: "user_message", messageId: `${ORIGIN}:q2`, text: "no emoji" }, "run:5"),
-          itemEvent({ type: "assistant_message", text: "Emoji gone.", streaming: false }, "run:5"),
-          runEvent("run.updated", "completed", "run:5"),
-          // A turn that only waits for its children still posts nothing.
-          runEvent("run.created", "running", "run:6"),
-          itemEvent({ type: "assistant_message", text: "Waiting.", streaming: false }, "run:6"),
-          runEvent("run.updated", "completed", "run:6"),
-        ],
-        onSay: { "run:4": ORIGIN },
-      });
-      assert.deepStrictEqual(
-        posts.map((post) => post.text),
-        ["16 CPUs, 64 GB.", "Started another child.", "Images ready.", "Emoji gone."],
-      );
-    }),
-  );
-
-  it.effect("posts a planning run's plan and waits for the user", () =>
+  it.effect("waits for the user after a plan, without posting it", () =>
     Effect.gen(function* () {
       const { posts, statuses } = yield* runBridge({
         existing: [thread("task", { tags: [ORIGIN], interactionMode: "plan" })],
         events: [
           runEvent("run.created", "running"),
-          itemEvent({ type: "assistant_message", text: "Let me look.", streaming: false }),
           itemEvent({ type: "proposed_plan", markdown: "# Plan\n- do it", streaming: false }),
           runEvent("run.updated", "completed"),
         ],
       });
-      assert.deepStrictEqual(posts.at(-1), {
-        ref: ORIGIN,
-        text: "# Plan\n- do it",
-      });
+      assert.deepStrictEqual(posts, []);
       assert.deepStrictEqual(statuses.at(-1), [ORIGIN, "waiting"]);
     }),
   );

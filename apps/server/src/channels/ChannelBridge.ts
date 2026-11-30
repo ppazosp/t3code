@@ -14,12 +14,9 @@ import type * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import type * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type { ChannelAdapter, ChannelError, ChannelEvent, ChannelMessage } from "./Channel.ts";
 import {
-  isAsked,
-  isPullRequestWake,
   isRouter,
   isStop,
   reportTarget,
-  resultText,
   routerMessageText,
   taskMessageText,
   tasksFrom,
@@ -34,17 +31,6 @@ const ACTIVE_RUN = new Set<OrchestrationV2Run["status"]>([
   "running",
   "waiting",
 ]);
-
-/** How a finished run ended, for its post; a rolled-back run counts as stopped. */
-const OUTCOME: Partial<
-  Record<OrchestrationV2Run["status"], "completed" | "failed" | "interrupted">
-> = {
-  completed: "completed",
-  failed: "failed",
-  interrupted: "interrupted",
-  cancelled: "interrupted",
-  rolled_back: "interrupted",
-};
 
 const LIMIT = 500;
 
@@ -98,8 +84,6 @@ export interface BridgeState {
   readonly answerIn: Map<string, string>;
   /** The other conversations the user asked each task from: it may post there too. */
   readonly askedFrom: Map<string, Set<string>>;
-  /** Where each task posted outside its own conversation during its current run. */
-  readonly saidIn: Map<string, Set<string>>;
 }
 
 export const makeState = (): BridgeState => ({
@@ -108,7 +92,6 @@ export const makeState = (): BridgeState => ({
   proposed: new Set(),
   answerIn: new Map(),
   askedFrom: new Map(),
-  saidIn: new Map(),
 });
 
 const remember = <K, V>(map: Map<K, V>, key: K, value: V) => {
@@ -116,13 +99,6 @@ const remember = <K, V>(map: Map<K, V>, key: K, value: V) => {
   map.set(key, value);
   if (map.size > LIMIT) map.delete(map.keys().next().value!);
 };
-
-/** Records that a task posted in a conversation with channel_say during its current run. */
-export function noteSaid(state: BridgeState, threadId: string, ref: string): void {
-  const said = state.saidIn.get(threadId) ?? new Set<string>();
-  said.add(ref);
-  remember(state.saidIn, threadId, said);
-}
 
 /** Marks the user's waiting requests in a conversation as handled, once something answered them. */
 export const markHandled = Effect.fn("ChannelBridge.markHandled")(function* (
@@ -157,22 +133,17 @@ const setStatus = (adapter: ChannelAdapter, ref: string, status: "working" | "id
 export const OUTSIDER_NOTE =
   "This super-t3 works only for the person who set it up and the guests they invited, so it did not act on your message.";
 
-/** One run of a task, posting its result where the task came from when it ends. */
+/** One run of a task, shown working in the conversation it answers until it ends. */
 interface RunReport {
   readonly adapter: ChannelAdapter;
   readonly ref: string;
-  /** The run answers a message the user asked from another conversation than the task's own. */
-  readonly elsewhere: boolean;
-  readonly threadId: string;
-  result: string | null;
-  plan: string | null;
 }
 
 /**
  * Connects channels to T3. A conversation a task came from is that task's: only the user's tag
  * reaches it there, carrying everything said since the last tag; nothing in it goes to the router.
- * Every other message goes to the router. Back in the channel, a task posts each run's answer, plan
- * or question; a run that ends to wait for the task's children posts nothing.
+ * Every other message goes to the router. Back in the channel, only a task's channel_say posts:
+ * T3 shows the task working while it runs, and posts nothing of its own when a run ends.
  */
 export const run = Effect.fn("ChannelBridge.run")(function* (input: {
   readonly adapters: ReadonlyArray<ChannelAdapter>;
@@ -205,8 +176,6 @@ export const run = Effect.fn("ChannelBridge.run")(function* (input: {
   const activeRuns = new Map<string, string>();
   // The message that started each active run, which says where an elsewhere answer goes.
   const runMessages = new Map<string, string>();
-  // Runs that answer someone though T3 started them: a child's result, or a tag that came in mid-run.
-  const answering = new Map<string, "child" | "asked">();
   // The message each task last read up to in its conversation.
   const lastRead = new Map<string, string>();
 
@@ -413,15 +382,7 @@ export const run = Effect.fn("ChannelBridge.run")(function* (input: {
     const ref = own === null ? null : (asked ?? own);
     const adapter = ref === null ? undefined : adapterFor(ref);
     if (ref === null || adapter === undefined) return;
-    reports.set(runId, {
-      adapter,
-      ref,
-      elsewhere: asked !== undefined,
-      threadId: thread.id,
-      result: null,
-      plan: null,
-    });
-    // The task says in its own words that it started, if it will take a while.
+    reports.set(runId, { adapter, ref });
     yield* setStatus(adapter, ref, "working");
   });
 
@@ -431,51 +392,22 @@ export const run = Effect.fn("ChannelBridge.run")(function* (input: {
 
   const onRun = Effect.fn("ChannelBridge.onRun")(function* (runRecord: OrchestrationV2Run) {
     const report = reports.get(runRecord.id);
-    if (report === undefined) {
-      if (!ACTIVE_RUN.has(runRecord.status)) {
-        if (activeRuns.get(runRecord.threadId) === runRecord.id) {
-          activeRuns.delete(runRecord.threadId);
-        }
-        answering.delete(runRecord.id);
-        return;
-      }
+    if (ACTIVE_RUN.has(runRecord.status)) {
+      if (report !== undefined) return;
       activeRuns.set(runRecord.threadId, runRecord.id);
       remember(runMessages, runRecord.id, runRecord.userMessageId);
       const thread = known.get(runRecord.threadId);
       if (thread !== undefined) yield* startReport(thread, runRecord.id);
       return;
     }
-    const outcome = OUTCOME[runRecord.status];
-    if (outcome === undefined) return;
-    reports.delete(runRecord.id);
-    activeRuns.delete(runRecord.threadId);
+    if (activeRuns.get(runRecord.threadId) === runRecord.id) activeRuns.delete(runRecord.threadId);
     runMessages.delete(runRecord.id);
-    const answers = answering.get(runRecord.id);
-    answering.delete(runRecord.id);
-    const asked = isAsked(runRecord, prefixes) || answers === "asked";
-    const saidThere = state.saidIn.get(runRecord.threadId)?.has(report.ref) === true;
-    state.saidIn.delete(runRecord.threadId);
-    // A turn that ends to wait for its children is not an answer. A turn someone asked for, or
-    // one reporting a child's result, is posted though other children still run.
-    if (
-      outcome === "completed" &&
-      !asked &&
-      answers !== "child" &&
-      childrenRunning(runRecord.threadId)
-    ) {
-      return;
-    }
-    // A plan is what a planning run ends with; it goes out like any answer, for the user to answer.
-    const text = resultText(outcome, report.plan ?? report.result);
-    // A task that already said it with channel_say is not repeated: asked from another
-    // conversation, or reporting a child's result nobody asked about in this run.
-    const quiet =
-      outcome === "completed" &&
-      (isPullRequestWake(runRecord) ||
-        (saidThere && (report.elsewhere || (answers === "child" && !asked))));
-    if (text !== null && !quiet) yield* report.adapter.post(report.ref, { text });
-    const waitsForUser =
-      outcome === "completed" && known.get(runRecord.threadId)?.interactionMode === "plan";
+    if (report === undefined) return;
+    reports.delete(runRecord.id);
+    const completed = runRecord.status === "completed";
+    // Still working while the task's children run: their results wake it again.
+    if (completed && childrenRunning(runRecord.threadId)) return;
+    const waitsForUser = completed && known.get(runRecord.threadId)?.interactionMode === "plan";
     yield* setStatus(report.adapter, report.ref, waitsForUser ? "waiting" : "idle");
   });
 
@@ -491,23 +423,7 @@ export const run = Effect.fn("ChannelBridge.run")(function* (input: {
       }
       if (event.type === "run.created" || event.type === "run.updated") {
         yield* onRun(event.payload);
-        return;
       }
-      if (event.type !== "turn-item.updated" || event.runId === undefined) return;
-      const item = event.payload;
-      if (item.type === "user_message" && isAsked({ userMessageId: item.messageId }, prefixes)) {
-        remember(answering, event.runId, "asked");
-      } else if (
-        item.type === "notification" &&
-        item.source.kind === "delegated_task" &&
-        answering.get(event.runId) !== "asked"
-      ) {
-        remember(answering, event.runId, "child");
-      }
-      const report = reports.get(event.runId);
-      if (report === undefined) return;
-      if (item.type === "assistant_message" && !item.streaming) report.result = item.text;
-      else if (item.type === "proposed_plan" && !item.streaming) report.plan = item.markdown;
     },
     Effect.catchCause((cause) =>
       Effect.logWarning("Could not report a task in its channel", { cause }),

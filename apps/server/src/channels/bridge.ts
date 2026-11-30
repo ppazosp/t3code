@@ -1,6 +1,5 @@
 import { GUEST_MARK, ROUTER_TAG } from "@t3tools/contracts";
 
-import { MERGED_WAKE_MESSAGE_PREFIX } from "../orchestration-v2/pullRequestWatch.ts";
 import type { ChannelMessage } from "./Channel.ts";
 
 /** What the bridge knows about a thread, kept current from T3's events. */
@@ -109,52 +108,10 @@ export function taskMessageText(input: {
   }
   if (input.planning) {
     parts.push(
-      "You were planning. If the user approves your plan, implement it now. If they want changes, revise the plan and end your turn with it, for them to answer.",
+      "You were planning. If the user approves your plan, implement it now. If they want changes, revise the plan, post a short version with channel_say and end your turn, for them to answer.",
     );
   }
   return parts.join("\n\n");
-}
-
-/**
- * A run T3 started itself to tell a task its pull request changed. Its final message is for the
- * task, not the people in its conversation: the task posts with channel_say when it has news.
- * A merge is the exception: it ends the work, so the task's answer is posted as the close.
- */
-export function isPullRequestWake(run: { readonly userMessageId: string }): boolean {
-  // The ids the pull request watch gives the messages it wakes a thread with.
-  return (
-    run.userMessageId.startsWith("message:pr-watch:") &&
-    !run.userMessageId.startsWith(MERGED_WAKE_MESSAGE_PREFIX)
-  );
-}
-
-/**
- * Whether someone asked for this run: a channel message, a router route or a dispatch brief.
- * Its answer goes out even while the thread's children still run.
- */
-export function isAsked(
-  run: { readonly userMessageId: string },
-  prefixes: ReadonlyArray<string>,
-): boolean {
-  const id = run.userMessageId;
-  return (
-    id.startsWith("route:") ||
-    id.startsWith("dispatch:") ||
-    prefixes.some((prefix) => id.startsWith(prefix))
-  );
-}
-
-/** What a worker posts when its run ends: its last message, or how it ended without one. */
-export function resultText(
-  outcome: "completed" | "failed" | "interrupted",
-  result: string | null,
-): string | null {
-  const text = result?.trim() ?? "";
-  if (outcome === "interrupted") return text === "" ? "Stopped." : `Stopped.\n\n${text}`;
-  if (outcome === "failed") {
-    return text === "" ? "This failed. Open it in T3 to see why." : `This failed.\n\n${text}`;
-  }
-  return text === "" ? null : text;
 }
 
 const channelLabel = (channel: string) => channel.charAt(0).toUpperCase() + channel.slice(1);

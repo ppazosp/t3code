@@ -5,7 +5,6 @@ import {
   isStop,
   originOf,
   reportTarget,
-  resultText,
   routerMessageText,
   sayTarget,
   type BridgeThread,
@@ -62,13 +61,6 @@ describe("bridge", () => {
     );
     assert.isNull(sayTarget({ own: ORIGIN, conversation: "slack:C9:9.0", askedFrom: asked }));
     assert.isNull(sayTarget({ own: ORIGIN, conversation: "slack:C2:2.0", askedFrom: undefined }));
-  });
-
-  it("posts a run's answer, or how it ended without one", () => {
-    assert.strictEqual(resultText("completed", " Done. "), "Done.");
-    assert.isNull(resultText("completed", null));
-    assert.strictEqual(resultText("interrupted", null), "Stopped.");
-    assert.strictEqual(resultText("failed", "Tests broke"), "This failed.\n\nTests broke");
   });
 
   it("reads stop only as the user's own request, with nothing else in it", () => {
