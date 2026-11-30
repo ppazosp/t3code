@@ -45,8 +45,8 @@ const DEFAULT_CONFIG_TEXT = `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`;
 /**
  * super-t3's own folder in T3's home: `config.json` (the router's and workers' models), `ROUTER.md`
  * (the router's system prompt), `WORKER.md` (added to every worker's) and one file per channel, such
- * as `SLACK.md` (added to a worker from that channel's conversation). They start as defaults and the
- * user edits them; each read takes the file as it is now, so an edit applies on the next turn.
+ * as `SLACK.md` (added to a worker from that channel's conversation). The user edits them, and each
+ * read takes the file as it is now; one the user never edited takes the new default on start.
  */
 export class SuperT3Home extends Context.Service<
   SuperT3Home,
@@ -90,27 +90,43 @@ export const layer = Layer.effect(
         }
       }
     }).pipe(Effect.ignore);
+    const read = (file: string) =>
+      fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
     // Seed what is missing; never overwrite what the user wrote.
     const seed = (file: string, text: string) =>
       fs
         .exists(file)
         .pipe(Effect.flatMap((exists) => (exists ? Effect.void : fs.writeFileString(file, text))));
+    // `.defaults` keeps the default each file last got: a file still equal to it was never edited,
+    // so it takes the new default. A file with no copy yet gets one only when it is the default.
+    const defaultsDir = path.join(dir, ".defaults");
+    const seedDefault = Effect.fn("SuperT3Home.seedDefault")(function* (
+      file: string,
+      text: string,
+    ) {
+      const copy = path.join(defaultsDir, path.basename(file));
+      const current = yield* read(file);
+      const given = yield* read(copy);
+      const unedited = current === undefined || current === given;
+      if (!unedited && current !== text) return;
+      if (current !== text) yield* fs.writeFileString(file, text);
+      if (given !== text) yield* fs.writeFileString(copy, text);
+    });
     yield* fs.makeDirectory(routerDir, { recursive: true }).pipe(Effect.ignore);
+    yield* fs.makeDirectory(defaultsDir, { recursive: true }).pipe(Effect.ignore);
     yield* renameLowerCase;
     yield* Effect.all([
       seed(files.config, DEFAULT_CONFIG_TEXT),
-      seed(files.router, DEFAULT_ROUTER_MD),
-      seed(files.worker, DEFAULT_WORKER_MD),
+      seedDefault(files.router, DEFAULT_ROUTER_MD),
+      seedDefault(files.worker, DEFAULT_WORKER_MD),
       ...CHANNELS.map((channel) =>
-        seed(channelFile(channel.name), defaultChannelInstructions(channel.name)!),
+        seedDefault(channelFile(channel.name), defaultChannelInstructions(channel.name)!),
       ),
     ]).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("Could not set up super-t3's folder", { cause }),
       ),
     );
-    const read = (file: string) =>
-      fs.readFileString(file).pipe(Effect.orElseSucceed(() => undefined));
     return SuperT3Home.of({
       dir,
       routerDir,
